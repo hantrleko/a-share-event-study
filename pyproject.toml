@@ -1,6 +1,6 @@
 [project]
 name = "ashare-event-study"
-version = "2.4.0"
+version = "3.0.0"
 description = "Reusable A-share event-study pipeline: abnormal returns, CAR paths, placebo tests, and regression tables."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -17,8 +17,8 @@ dependencies = [
 
 [project.optional-dependencies]
 market = ["akshare>=1.14"]
-app = ["streamlit>=1.32", "plotly>=5.20"]
-all = ["akshare>=1.14", "streamlit>=1.32", "plotly>=5.20"]
+app = ["fastapi>=0.115", "uvicorn[standard]>=0.32", "python-multipart>=0.0.12", "openpyxl>=3.1", "streamlit>=1.32", "plotly>=5.20"]
+all = ["akshare>=1.14", "fastapi>=0.115", "uvicorn[standard]>=0.32", "python-multipart>=0.0.12", "openpyxl>=3.1", "streamlit>=1.32", "plotly>=5.20"]
 dev = ["ruff>=0.6"]
 
 [project.scripts]

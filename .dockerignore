@@ -11,3 +11,6 @@ paper/tabs
 paper/figs
 .railway
 .streamlit/secrets.toml
+frontend/node_modules
+frontend/dist
+data/storage

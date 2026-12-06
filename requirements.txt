@@ -9,3 +9,7 @@ pyfixest>=0.20
 akshare>=1.14
 streamlit>=1.32
 plotly>=5.20
+fastapi>=0.115
+uvicorn[standard]>=0.32
+python-multipart>=0.0.12
+openpyxl>=3.1
