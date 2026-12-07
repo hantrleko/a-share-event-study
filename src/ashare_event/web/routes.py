@@ -80,14 +80,15 @@ def _execute_study_sync(req: StudyRunRequest, *, emit=None) -> tuple[str, dict[s
             label, pct = _STEP_LABELS.get(step_key, (step_key, 50))
             emit({"type": "progress", "step": step_key, "label": label, "pct": pct})
 
-    def on_download(done: int, total: int, label: str) -> None:
+    def on_download(done: int, total: int, label: str, from_cache: bool = False) -> None:
         if emit is not None and total > 0:
             pct = 15 + int(25 * min(done, total) / total)
+            tag = "缓存" if from_cache else "下载"
             emit(
                 {
                     "type": "progress",
                     "step": "download",
-                    "label": f"拉取行情 {done}/{total} · {label}",
+                    "label": f"拉取行情 {done}/{total} · {label}（{tag}）",
                     "pct": pct,
                 }
             )

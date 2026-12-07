@@ -124,3 +124,51 @@ def test_study_run_placebo_robustness_and_downloads(client: TestClient):
     sc = client.get("/api/reports/showcase-demo-v3")
     assert sc.status_code == 200
     assert json.loads(sc.text)["slug"] == "showcase-demo-v3"
+
+
+def test_akshare_study_run_invokes_four_arg_on_download(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import numpy as np
+    import pandas as pd
+
+    from ashare_event import market as market_mod
+
+    dates = pd.bdate_range("2021-01-04", periods=700)
+    rng = np.random.default_rng(42)
+    mkt_ret = rng.normal(0.0002, 0.01, size=len(dates))
+    mkt_ret[0] = 0.0
+    market_df = pd.DataFrame({"date": dates, "close": 4000.0 * np.cumprod(1.0 + mkt_ret)})
+
+    def fake_fetch_stock(code: str, start: str, end: str, adjust: str) -> pd.DataFrame:
+        eps = rng.normal(0.0, 0.01, size=len(dates))
+        ret = mkt_ret + eps
+        ret[0] = 0.0
+        return pd.DataFrame({"code": code, "date": dates, "close": 10.0 * np.cumprod(1.0 + ret)})
+
+    def fake_fetch_index(symbol: str, start: str, end: str) -> pd.DataFrame:
+        return market_df.copy()
+
+    monkeypatch.setenv("ASHARE_RAW_DIR", str(tmp_path / "raw"))
+    monkeypatch.setattr(market_mod, "fetch_stock", fake_fetch_stock)
+    monkeypatch.setattr(market_mod, "fetch_index", fake_fetch_index)
+
+    res = client.post(
+        "/api/studies/run",
+        json={
+            "source": "custom",
+            "market_mode": "akshare",
+            "model": "market",
+            "drop_event_day_limit": False,
+            "run_placebo": False,
+            "placebo_draws": 0,
+            "events": [
+                {"code": "002230", "event_date": "2023-07-13", "firm_name": "科大讯飞", "industry": "软件"},
+                {"code": "688111", "event_date": "2023-07-13", "firm_name": "金山办公", "industry": "软件"},
+            ],
+        },
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["status"] == "complete"
+    assert body["payload"]["kpis"]["n_events"] == 2
