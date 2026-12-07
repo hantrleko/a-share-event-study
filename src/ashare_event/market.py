@@ -374,13 +374,18 @@ def _cached_or_fetch(path: Path, start_ts, end_ts, adjust, symbol: str, fetch) -
     if path.exists() and not _extend_enabled():
         _coverage_error(path, _read_meta(path), start_ts.date(), end_ts.date(), adjust)
     if path.exists():
-        side = path.with_name(path.stem + ".extended.parquet")
-        loaded = _load_if_covers(side, start_ts, end_ts, adjust)
-        if loaded is not None:
-            return loaded, True
-        if side.exists():
-            _coverage_error(side, _read_meta(side), start_ts.date(), end_ts.date(), adjust)
+        for candidate in sorted(path.parent.glob(f"{path.stem}.*.parquet")):
+            loaded = _load_if_covers(candidate, start_ts, end_ts, adjust)
+            if loaded is not None:
+                return loaded, True
+        adj_tag = adjust if adjust else "none"
+        side = path.with_name(f"{path.stem}.{_ymd(start_ts)}_{_ymd(end_ts)}_{adj_tag}.parquet")
         frame = fetch()
+        if side.exists():
+            loaded = _load_if_covers(side, start_ts, end_ts, adjust)
+            if loaded is not None:
+                return loaded, True
+            _coverage_error(side, _read_meta(side), start_ts.date(), end_ts.date(), adjust)
         _store_download(frame, side, start_ts, end_ts, adjust, symbol)
         return frame, False
     frame = fetch()

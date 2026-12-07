@@ -20,7 +20,8 @@ COPY --from=frontend-builder /frontend/dist /app/frontend/dist
 
 ENV PYTHONPATH=/app/src \
     MPLCONFIGDIR=/tmp/matplotlib \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    ASHARE_EXTEND_CACHE=1
 
 RUN python -c "from matplotlib import font_manager as fm; names={f.name for f in fm.fontManager.ttflist}; assert any('Noto' in name and 'CJK' in name for name in names), sorted(name for name in names if 'Noto' in name)"
 

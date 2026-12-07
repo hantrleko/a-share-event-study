@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import types
@@ -480,6 +481,37 @@ class DesignTests(unittest.TestCase):
             self.assertEqual(idx["date"].dt.strftime("%Y-%m-%d").tolist(), ["2024-01-02", "2024-01-03"])
         finally:
             market_mod._EM_COOLDOWN_UNTIL = 0.0
+
+    def test_extend_cache_supports_multiple_ranges_without_overwriting(self):
+        from ashare_event import market as market_mod
+
+        calls: list[tuple[str, str]] = []
+
+        def fake_fetch_index(symbol: str, start: str, end: str) -> pd.DataFrame:
+            calls.append((start, end))
+            dates = pd.bdate_range(start, end)
+            return pd.DataFrame({"date": dates, "close": 4000.0})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp)
+            try:
+                with mock.patch.dict(os.environ, {"ASHARE_EXTEND_CACHE": "1"}):
+                    with mock.patch.object(market_mod, "fetch_index", side_effect=fake_fetch_index):
+                        market_mod.load_or_download_index("000300", "2021-10-20", "2024-05-27", raw)
+                        market_mod.load_or_download_index("000300", "2021-01-19", "2023-08-27", raw)
+                        market_mod.load_or_download_index("000300", "2020-01-01", "2025-01-01", raw)
+                        # Repeat 2nd range -> should hit sidecar cache without calling fetch_index again
+                        market_mod.load_or_download_index("000300", "2021-01-19", "2023-08-27", raw)
+
+                self.assertEqual(len(calls), 3)
+                files = sorted(p.name for p in (raw / "index").glob("000300*.parquet"))
+                self.assertEqual(len(files), 3)
+                self.assertIn("000300.parquet", files)
+            finally:
+                with market_mod._MEMORY_LOCK:
+                    for item in list(market_mod._MEMORY):
+                        if str(raw.resolve()) in item:
+                            market_mod._MEMORY.pop(item, None)
 
 
 if __name__ == "__main__":

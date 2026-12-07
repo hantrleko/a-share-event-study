@@ -12,6 +12,7 @@ def main() -> int:
     root = Path(__file__).resolve().parent
     env = os.environ.copy()
     env["PYTHONPATH"] = str(root / "src")
+    env.setdefault("ASHARE_EXTEND_CACHE", "1")
     port = env.get("PORT", "8080")
 
     if env.get("ASHARE_UI", "").strip().lower() == "streamlit":
