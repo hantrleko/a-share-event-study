@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from ashare_event.market import MarketDataError, resolve_raw_dir
+from ashare_event.market import MarketDataError, resolve_ak_callable, resolve_raw_dir
 
 CASE_ID = "ai_policy_20230713"
 
@@ -341,7 +341,8 @@ def load_sw_catalog(raw_dir: Path, fetch=None) -> tuple[pd.DataFrame, bool]:
         else:
             import akshare as ak
 
-            frame = ak.index_realtime_sw(symbol="一级行业")
+            fetcher = resolve_ak_callable(ak, "index_spot_sw", "index_realtime_sw")
+            frame = fetcher(symbol="一级行业")
         return normalize_sw_catalog(frame)
 
     return _read_or_store(path, _fetch)

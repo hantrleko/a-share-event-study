@@ -69,11 +69,21 @@ def _retry(action, label: str):
     raise MarketDataError(f"{label} 连续 3 次没有成功：{last}")
 
 
+def resolve_ak_callable(ak_module, *names: str):
+    """Return the first available AKShare callable from *names (newest name first)."""
+    for name in names:
+        fn = getattr(ak_module, name, None)
+        if callable(fn):
+            return fn
+    raise MarketDataError(f"当前安装的 AKShare 版本不支持以下任一接口：{', '.join(names)}")
+
+
 def fetch_stock(code: str, start: str, end: str, adjust: str) -> pd.DataFrame:
     def once():
         import akshare as ak
 
-        frame = ak.stock_zh_a_hist(
+        fetcher = resolve_ak_callable(ak, "stock_zh_a_hist_em", "stock_zh_a_hist")
+        frame = fetcher(
             symbol=code,
             period="daily",
             start_date=start,
@@ -91,7 +101,8 @@ def fetch_index(symbol: str, start: str, end: str) -> pd.DataFrame:
     def once():
         import akshare as ak
 
-        frame = ak.index_zh_a_hist(symbol=symbol, period="daily", start_date=start, end_date=end)
+        fetcher = resolve_ak_callable(ak, "index_zh_hist_em", "index_zh_a_hist")
+        frame = fetcher(symbol=symbol, period="daily", start_date=start, end_date=end)
         if frame is None or frame.empty:
             raise MarketDataError(f"AKShare 没有返回指数 {symbol} 的行情。")
         return normalize_ohlc(frame)

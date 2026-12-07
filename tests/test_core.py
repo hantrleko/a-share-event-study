@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -15,7 +17,14 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from ashare_event.config import ConfigError, load_config
 from ashare_event.inference import kp_factor
-from ashare_event.market import MarketDataError, download_cached_market, load_or_download_stock, normalize_ohlc
+from ashare_event.market import (
+    MarketDataError,
+    download_cached_market,
+    fetch_index,
+    fetch_stock,
+    load_or_download_stock,
+    normalize_ohlc,
+)
 from ashare_event.pipeline import run_study
 from ashare_event.returns import estimate_events
 from ashare_event.schema import SchemaError, apply_column_roles, load_events, normalize_code
@@ -377,6 +386,42 @@ class DesignTests(unittest.TestCase):
                     for code in ("000001", "000002"):
                         market_mod._MEMORY.pop(str((raw / "prices" / f"{code}.parquet").resolve()), None)
                     market_mod._MEMORY.pop(str(index_path.resolve()), None)
+
+    def test_akshare_fetch_supports_new_and_legacy_names(self):
+        stock_df = pd.DataFrame({"日期": ["2024-01-02", "2024-01-03"], "收盘": [1680.0, 1695.0]})
+        index_df = pd.DataFrame({"日期": ["2024-01-02", "2024-01-03"], "收盘": [3400.0, 3420.0]})
+
+        class _FakeAkNew(types.ModuleType):
+            def __getattr__(self, name: str):
+                raise AttributeError(f"{name} 已在 1.20.46 更名")
+
+        fake_new = _FakeAkNew("akshare")
+        fake_new.stock_zh_a_hist_em = lambda **_kwargs: stock_df.copy()
+        fake_new.index_zh_hist_em = lambda **_kwargs: index_df.copy()
+
+        with mock.patch.dict(sys.modules, {"akshare": fake_new}):
+            got_stock = fetch_stock("600519", "20240101", "20240110", "qfq")
+            got_index = fetch_index("000300", "20240101", "20240110")
+        self.assertEqual(list(got_stock["code"].unique()), ["600519"])
+        self.assertEqual(len(got_stock), 2)
+        self.assertEqual(len(got_index), 2)
+
+        fake_legacy = types.ModuleType("akshare")
+        fake_legacy.stock_zh_a_hist = lambda **_kwargs: stock_df.copy()
+        fake_legacy.index_zh_a_hist = lambda **_kwargs: index_df.copy()
+
+        with mock.patch.dict(sys.modules, {"akshare": fake_legacy}):
+            got_stock_legacy = fetch_stock("600519", "20240101", "20240110", "qfq")
+            got_index_legacy = fetch_index("000300", "20240101", "20240110")
+        self.assertEqual(len(got_stock_legacy), 2)
+        self.assertEqual(len(got_index_legacy), 2)
+
+        fake_empty = types.ModuleType("akshare")
+        with mock.patch.dict(sys.modules, {"akshare": fake_empty}):
+            with self.assertRaises(MarketDataError):
+                fetch_stock("600519", "20240101", "20240110", "qfq")
+            with self.assertRaises(MarketDataError):
+                fetch_index("000300", "20240101", "20240110")
 
 
 if __name__ == "__main__":

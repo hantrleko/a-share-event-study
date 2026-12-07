@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -19,6 +22,7 @@ from ashare_event.reference import (
     class_l1_index,
     l1_name,
     load_case_events,
+    load_sw_catalog,
     normalize_membership,
     normalize_sw_catalog,
 )
@@ -176,6 +180,29 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(len(events), 4)
         self.assertFalse(events["firm_name"].astype(str).str.contains("示例").any())
         self.assertEqual(set(pd.to_datetime(events["event_date"]).dt.strftime("%Y-%m-%d")), {"2023-07-13"})
+
+    def test_sw_catalog_supports_new_and_legacy_akshare_names(self):
+        raw_catalog = pd.DataFrame({"指数代码": ["801780", "801790"], "指数名称": ["银行(申万)", "非银金融(申万)"]})
+
+        class _FakeAkNew(types.ModuleType):
+            def __getattr__(self, name: str):
+                raise AttributeError(f"{name} 已在 1.20.45 更名为 index_spot_sw")
+
+        fake_new = _FakeAkNew("akshare")
+        fake_new.index_spot_sw = lambda symbol="一级行业": raw_catalog.copy()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(sys.modules, {"akshare": fake_new}):
+                catalog, hit = load_sw_catalog(Path(tmp))
+            self.assertFalse(hit)
+            self.assertEqual(catalog["name"].tolist(), ["银行", "非银金融"])
+
+        fake_legacy = types.ModuleType("akshare")
+        fake_legacy.index_realtime_sw = lambda symbol="一级行业": raw_catalog.copy()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(sys.modules, {"akshare": fake_legacy}):
+                catalog, hit = load_sw_catalog(Path(tmp))
+            self.assertFalse(hit)
+            self.assertEqual(catalog["code"].tolist(), ["801780", "801790"])
 
 
 if __name__ == "__main__":
