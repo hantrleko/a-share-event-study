@@ -401,7 +401,7 @@ def _placebo_density(nulls: np.ndarray, actual_pp: float, scale: float) -> dict[
     if scaled.size < 4:
         return {"density": [], "histogram": []}
     spread = float(np.std(scaled))
-    if spread < 1e-10:
+    if spread < 1e-8 or float(np.ptp(scaled)) < 1e-7:
         center = float(scaled[0])
         sigma = max(abs(center) * 0.04, 0.05)
         lo = float(min(center - 4.0 * sigma, actual_pp - 2.0 * sigma))

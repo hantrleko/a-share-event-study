@@ -156,7 +156,20 @@ def save_placebo(
     nulls = nulls[np.isfinite(nulls)] * scale
     actual = result.get("actual", np.nan) * scale
     if nulls.size:
-        ax.hist(nulls, bins=min(20, max(5, int(np.sqrt(nulls.size)))), color=BLUE, alpha=0.85, edgecolor="white")
+        n_bins = min(20, max(5, int(np.sqrt(nulls.size))))
+        if float(np.ptp(nulls)) < 1e-8:
+            center = float(nulls[0])
+            pad = max(abs(center) * 0.1, 0.5)
+            ax.hist(
+                nulls,
+                bins=n_bins,
+                range=(center - pad, center + pad),
+                color=BLUE,
+                alpha=0.85,
+                edgecolor="white",
+            )
+        else:
+            ax.hist(nulls, bins=n_bins, color=BLUE, alpha=0.85, edgecolor="white")
     if np.isfinite(actual):
         ax.axvline(actual, color=VERMILLION, linewidth=1.4)
     ax.set_xlabel(text(language, "placebo_x"))

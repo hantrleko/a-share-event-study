@@ -221,7 +221,7 @@ def test_small_sample_placebo_all_demo_models_and_factor_upload(
             "market_mode": "akshare",
             "model": "market",
             "run_placebo": True,
-            "placebo_draws": 20,
+            "placebo_draws": 40,
             "events": [
                 {"code": "600519", "event_date": "2023-07-13", "firm_name": "贵州茅台", "industry": "食品饮料"},
                 {"code": "601318", "event_date": "2023-07-13", "firm_name": "中国平安", "industry": "非银金融"},
@@ -235,9 +235,22 @@ def test_small_sample_placebo_all_demo_models_and_factor_upload(
     placebos = four_body["payload"]["placebos"]
     assert placebos["in_time"]["draws"] > 0
     assert placebos["in_time"]["p_value"] is not None
+    assert placebos["in_space"]["p_value"] == 1.0
     assert len(placebos["in_time"]["density"]) > 10
     assert len(placebos["in_space"]["density"]) > 10
-    assert four_body["payload"]["kpis"]["placebo_p_min"] is not None
+    assert four_body["payload"]["kpis"]["placebo_p_min"] == placebos["in_time"]["p_value"]
+
+    from ashare_event.figures import save_placebo
+
+    ulp_nulls = np.array([-0.0224] * 39 + [np.nextafter(-0.0224, 0.0)])
+    save_placebo(
+        {"mode": "in_space", "actual": -0.0224, "nulls": ulp_nulls},
+        tmp_path / "ulp_placebo.png",
+        language="zh",
+        scale=100.0,
+        size=(6.5, 4.0),
+    )
+    assert (tmp_path / "ulp_placebo.png").exists()
 
     # Saved report includes request metadata
     saved = client.get(f"/api/reports/{four_body['slug']}")

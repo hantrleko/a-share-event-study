@@ -207,7 +207,8 @@ def placebo_sentence(language: str, mode: str, pack: dict, scale: float) -> str:
 
 
 def _pack(mode: str, actual: float, draws: np.ndarray) -> dict:
-    if draws.size == 0:
+    finite = draws[np.isfinite(draws)]
+    if finite.size == 0:
         return {
             "mode": mode,
             "draws": 0,
@@ -217,18 +218,26 @@ def _pack(mode: str, actual: float, draws: np.ndarray) -> dict:
             "p95": np.nan,
             "percentile": np.nan,
             "p_value": np.nan,
-            "nulls": draws,
+            "nulls": finite,
         }
+    tol = 1e-12 * max(1.0, abs(float(actual)) if np.isfinite(actual) else 1.0)
+    if finite.size > 1 and float(np.ptp(finite)) <= tol:
+        center = (
+            float(actual)
+            if (np.isfinite(actual) and abs(float(finite.mean()) - float(actual)) <= 10.0 * tol)
+            else float(finite.mean())
+        )
+        finite = np.full(finite.size, center, dtype=float)
     return {
         "mode": mode,
-        "draws": int(draws.size),
+        "draws": int(finite.size),
         "actual": float(actual),
-        "null_mean": float(draws.mean()),
-        "p05": float(np.quantile(draws, 0.05)),
-        "p95": float(np.quantile(draws, 0.95)),
-        "percentile": _percentile(actual, draws),
-        "p_value": _p_value(actual, draws),
-        "nulls": draws,
+        "null_mean": float(finite.mean()),
+        "p05": float(np.quantile(finite, 0.05)),
+        "p95": float(np.quantile(finite, 0.95)),
+        "percentile": _percentile(actual, finite),
+        "p_value": _p_value(actual, finite),
+        "nulls": finite,
     }
 
 
