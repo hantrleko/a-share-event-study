@@ -6,6 +6,7 @@ cached date range raises, instead of overwriting data/raw.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import threading
@@ -26,6 +27,17 @@ class MarketDataError(RuntimeError):
 
 _MEMORY: dict[str, tuple] = {}
 _MEMORY_LOCK = threading.Lock()
+_EM_COOLDOWN_LOCK = threading.Lock()
+_EM_COOLDOWN_UNTIL = 0.0
+_EM_RATE_LIMIT_MARKERS = (
+    "限流",
+    "断开了连接",
+    "remotedisconnected",
+    "connection aborted",
+    "connectionreseterror",
+    "max retries exceeded",
+    "timed out",
+)
 
 
 def normalize_ohlc(frame: pd.DataFrame, code: str | None = None) -> pd.DataFrame:
@@ -71,41 +83,182 @@ def _retry(action, label: str):
 
 def resolve_ak_callable(ak_module, *names: str):
     """Return the first available AKShare callable from *names (newest name first)."""
+    fn = _first_ak_callable(ak_module, *names)
+    if fn is not None:
+        return fn
+    raise MarketDataError(f"当前安装的 AKShare 版本不支持以下任一接口：{', '.join(names)}")
+
+
+def _first_ak_callable(ak_module, *names: str):
     for name in names:
         fn = getattr(ak_module, name, None)
         if callable(fn):
             return fn
-    raise MarketDataError(f"当前安装的 AKShare 版本不支持以下任一接口：{', '.join(names)}")
+    return None
+
+
+def _em_in_cooldown() -> bool:
+    with _EM_COOLDOWN_LOCK:
+        return time.monotonic() < _EM_COOLDOWN_UNTIL
+
+
+def _mark_em_cooldown(seconds: float = 600.0) -> None:
+    global _EM_COOLDOWN_UNTIL
+    with _EM_COOLDOWN_LOCK:
+        _EM_COOLDOWN_UNTIL = max(_EM_COOLDOWN_UNTIL, time.monotonic() + seconds)
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    detail = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in detail for marker in _EM_RATE_LIMIT_MARKERS)
+
+
+def _prefixed_stock_symbol(code: str) -> str:
+    digits = "".join(ch for ch in str(code).strip() if ch.isdigit()).zfill(6)[-6:]
+    if digits.startswith(("4", "8", "92")):
+        return f"bj{digits}"
+    if digits.startswith(("5", "6", "9")):
+        return f"sh{digits}"
+    return f"sz{digits}"
+
+
+def _prefixed_index_symbol(symbol: str) -> str:
+    text = str(symbol).strip()
+    lowered = text.lower()
+    if lowered.startswith(("sh", "sz", "csi")):
+        return lowered
+    digits = "".join(ch for ch in text if ch.isdigit()).zfill(6)[-6:]
+    return f"sz{digits}" if digits.startswith("399") else f"sh{digits}"
+
+
+def _source_order() -> tuple[str, ...]:
+    pref = os.environ.get("ASHARE_MARKET_SOURCE", "auto").strip().lower()
+    if pref == "tx":
+        return ("tx", "sina", "em")
+    if pref == "sina":
+        return ("sina", "tx", "em")
+    return ("em", "tx", "sina")
+
+
+def _call_with_supported_kwargs(fn, **kwargs):
+    sig = inspect.signature(fn)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return fn(**kwargs)
+    accepted = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    return fn(**accepted)
+
+
+def _filter_date_window(frame: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
+    start_ts = pd.Timestamp(start).normalize()
+    end_ts = pd.Timestamp(end).normalize()
+    mask = (frame["date"] >= start_ts) & (frame["date"] <= end_ts)
+    return frame.loc[mask].copy()
+
+
+def _fetch_with_fallback(
+    ak_module,
+    specs: dict[str, tuple[tuple[str, ...], dict]],
+    normalizer,
+    start: str,
+    end: str,
+    missing_msg: str,
+    empty_msg: str,
+) -> pd.DataFrame:
+    order = _source_order()
+    has_non_em = any(_first_ak_callable(ak_module, *specs[s][0]) is not None for s in order if s != "em")
+    found_any_callable = False
+    errors: list[str] = []
+
+    for source in order:
+        names, kwargs = specs[source]
+        fetcher = _first_ak_callable(ak_module, *names)
+        if fetcher is None:
+            continue
+        if source == "em" and _em_in_cooldown() and has_non_em:
+            continue
+        found_any_callable = True
+        try:
+            frame = _call_with_supported_kwargs(fetcher, **kwargs)
+        except Exception as exc:
+            if source == "em" and _is_rate_limit_error(exc):
+                _mark_em_cooldown()
+            errors.append(f"{source}: {exc}")
+            continue
+        if frame is not None and not frame.empty:
+            out = _filter_date_window(normalizer(frame), start, end)
+            if not out.empty:
+                return out
+        errors.append(f"{source}: 空行情")
+
+    if not found_any_callable:
+        raise MarketDataError(missing_msg)
+    if errors:
+        raise RuntimeError("；".join(errors))
+    raise MarketDataError(empty_msg)
 
 
 def fetch_stock(code: str, start: str, end: str, adjust: str) -> pd.DataFrame:
+    prefixed = _prefixed_stock_symbol(code)
+    specs = {
+        "em": (
+            ("stock_zh_a_hist_em", "stock_zh_a_hist"),
+            {"symbol": code, "period": "daily", "start_date": start, "end_date": end, "adjust": adjust},
+        ),
+        "tx": (
+            ("stock_zh_a_hist_tx",),
+            {"symbol": prefixed, "start_date": start, "end_date": end, "adjust": adjust},
+        ),
+        "sina": (
+            ("stock_zh_a_hist_sina", "stock_zh_a_daily"),
+            {"symbol": prefixed, "period": "daily", "start_date": start, "end_date": end, "adjust": adjust},
+        ),
+    }
+
     def once():
         import akshare as ak
 
-        fetcher = resolve_ak_callable(ak, "stock_zh_a_hist_em", "stock_zh_a_hist")
-        frame = fetcher(
-            symbol=code,
-            period="daily",
-            start_date=start,
-            end_date=end,
-            adjust=adjust,
+        return _fetch_with_fallback(
+            ak,
+            specs,
+            lambda frame: normalize_ohlc(frame, code=code),
+            start,
+            end,
+            "当前安装的 AKShare 版本不支持个股历史行情接口。",
+            f"AKShare 没有返回 {code} 的行情。",
         )
-        if frame is None or frame.empty:
-            raise MarketDataError(f"AKShare 没有返回 {code} 的行情。")
-        return normalize_ohlc(frame, code=code)
 
     return _retry(once, f"{code} 行情")
 
 
 def fetch_index(symbol: str, start: str, end: str) -> pd.DataFrame:
+    prefixed = _prefixed_index_symbol(symbol)
+    specs = {
+        "em": (
+            ("index_zh_hist_em", "index_zh_a_hist"),
+            {"symbol": symbol, "period": "daily", "start_date": start, "end_date": end},
+        ),
+        "tx": (
+            ("index_zh_daily_tx", "stock_zh_index_daily_tx"),
+            {"symbol": prefixed, "start_date": start, "end_date": end},
+        ),
+        "sina": (
+            ("index_zh_daily_sina", "stock_zh_index_daily"),
+            {"symbol": prefixed, "start_date": start, "end_date": end},
+        ),
+    }
+
     def once():
         import akshare as ak
 
-        fetcher = resolve_ak_callable(ak, "index_zh_hist_em", "index_zh_a_hist")
-        frame = fetcher(symbol=symbol, period="daily", start_date=start, end_date=end)
-        if frame is None or frame.empty:
-            raise MarketDataError(f"AKShare 没有返回指数 {symbol} 的行情。")
-        return normalize_ohlc(frame)
+        return _fetch_with_fallback(
+            ak,
+            specs,
+            normalize_ohlc,
+            start,
+            end,
+            "当前安装的 AKShare 版本不支持指数历史行情接口。",
+            f"AKShare 没有返回指数 {symbol} 的行情。",
+        )
 
     return _retry(once, f"指数 {symbol}")
 
