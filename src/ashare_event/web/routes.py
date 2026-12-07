@@ -22,11 +22,14 @@ from ashare_event import __version__
 from ashare_event.audit import audit_grid
 from ashare_event.bundle import build_zip
 from ashare_event.config import window_suffix
+from ashare_event.inference import mean_residual_correlation, summarize_window
+from ashare_event.market import MarketDataError, read_factor_frame
 from ashare_event.pipeline import _load_inputs, run_study
 from ashare_event.placebo import run_placebos
 from ashare_event.reference import apply_builtin
 from ashare_event.returns import estimate_events, winsorize_events
 from ashare_event.schema import SchemaError, load_events, rename_to_standard
+from ashare_event.simulate import simulate_factors_frame, simulate_industry_frame
 from ashare_event.text_import import events_from_filing_text, read_filing_table
 from ashare_event.web.excel_export import build_excel_bytes
 from ashare_event.web.presets import (
@@ -73,6 +76,7 @@ _JOB_QUEUES: dict[str, queue.Queue[dict[str, Any]]] = {}
 def _execute_study_sync(req: StudyRunRequest, *, emit=None) -> tuple[str, dict[str, Any]]:
     cfg = build_config_from_request(req)
     events_frame, title = resolve_events_for_request(req)
+    factors_frame = pd.DataFrame(req.factors) if req.factors else None
     slug = new_slug("ef")
 
     def on_step(step_key: str) -> None:
@@ -102,6 +106,7 @@ def _execute_study_sync(req: StudyRunRequest, *, emit=None) -> tuple[str, dict[s
             run_placebo=bool(req.run_placebo and req.placebo_draws > 0),
             export=True,
             events_frame=events_frame,
+            factors_frame=factors_frame,
             output_dir=Path(tmp),
             on_step=on_step,
             on_download=on_download,
@@ -261,6 +266,55 @@ async def upload_events(file: UploadFile = File(...)) -> dict[str, Any]:
     }
 
 
+@router.post("/factors/upload")
+async def upload_factors(file: UploadFile = File(...)) -> dict[str, Any]:
+    raw_bytes = await file.read()
+    filename = file.filename or "factors.csv"
+    suffix = Path(filename).suffix.lower()
+    try:
+        if suffix in {".parquet", ".dta"}:
+            df = read_filing_table(io.BytesIO(raw_bytes), name=filename)
+        elif suffix in {".xlsx", ".xls"}:
+            df = pd.read_excel(io.BytesIO(raw_bytes))
+        else:
+            try:
+                text = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = raw_bytes.decode("gbk", errors="replace")
+            df = pd.read_csv(io.StringIO(text))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"因子文件解析失败：{exc}") from exc
+
+    if df is None or df.empty:
+        raise HTTPException(status_code=400, detail="上传的因子文件为空。")
+
+    try:
+        clean = read_factor_frame(df)
+    except (MarketDataError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    cols = [c for c in clean.columns if c != "date"]
+    supported = ["ff3"]
+    if {"rmw", "cma"}.issubset(clean.columns):
+        supported.append("ff5")
+    if "umd" in clean.columns:
+        supported.append("carhart")
+
+    start_date = pd.Timestamp(clean["date"].min()).strftime("%Y-%m-%d")
+    end_date = pd.Timestamp(clean["date"].max()).strftime("%Y-%m-%d")
+    out = clean.copy()
+    out["date"] = pd.to_datetime(out["date"]).dt.strftime("%Y-%m-%d")
+    return {
+        "filename": filename,
+        "rows": len(out),
+        "start": start_date,
+        "end": end_date,
+        "columns": cols,
+        "supported_models": supported,
+        "factors": sanitize_json(out),
+    }
+
+
 @router.post("/studies/run")
 def run_study_endpoint(
     req: StudyRunRequest,
@@ -289,9 +343,9 @@ def run_study_endpoint(
 
     def _worker() -> None:
         try:
-            slug, payload = _execute_study_sync(req, emit=_emit)
+            slug, _payload = _execute_study_sync(req, emit=_emit)
             save_job(job_id, "complete", {"step": "complete", "label": "计算完成", "pct": 100}, slug=slug)
-            q.put({"type": "complete", "slug": slug, "payload": payload})
+            q.put({"type": "complete", "slug": slug})
         except Exception as exc:
             err_msg = str(exc)
             save_job(job_id, "error", {"step": "error", "label": err_msg, "pct": 100}, error=err_msg)
@@ -325,8 +379,7 @@ async def stream_job(job_id: str) -> StreamingResponse:
                 yield f"data: {json.dumps({'type': 'error', 'message': '任务不存在'}, ensure_ascii=False)}\n\n"
                 return
             if job["status"] == "complete" and job.get("slug"):
-                rep = get_report(job["slug"])
-                yield f"data: {json.dumps({'type': 'complete', 'slug': job['slug'], 'payload': rep['payload'] if rep else None}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'type': 'complete', 'slug': job['slug']}, ensure_ascii=False)}\n\n"
                 return
             if job["status"] == "error":
                 yield f"data: {json.dumps({'type': 'error', 'message': job.get('error') or '计算失败'}, ensure_ascii=False)}\n\n"
@@ -362,16 +415,21 @@ def run_study_robustness(slug: str, req: RobustnessRequest | None = None) -> dic
     if not raw_req:
         raise HTTPException(status_code=400, detail="该历史报告缺少可重跑参数。")
     study_req = StudyRunRequest(**raw_req)
-    cfg = build_config_from_request(study_req)
-    events_frame, _ = resolve_events_for_request(study_req)
-    rob = compute_extended_robustness(
-        cfg,
-        events_frame=events_frame,
-        industries=study_req.industries,
-        event_types=study_req.event_types,
-        include_ch3=req.include_ch3 if req else True,
-        include_industry=req.include_industry if req else True,
-    )
+    try:
+        cfg = build_config_from_request(study_req)
+        events_frame, _ = resolve_events_for_request(study_req)
+        factors_frame = pd.DataFrame(study_req.factors) if study_req.factors else None
+        rob = compute_extended_robustness(
+            cfg,
+            events_frame=events_frame,
+            factors_frame=factors_frame,
+            industries=study_req.industries,
+            event_types=study_req.event_types,
+            include_ch3=req.include_ch3 if req else True,
+            include_industry=req.include_industry if req else True,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     save_robustness(slug, rob)
     return rob
 
@@ -392,46 +450,81 @@ def run_study_placebo(slug: str, req: PlaceboRequest | None = None) -> dict[str,
         study_req.placebo_draws = 100
     study_req.run_placebo = True
 
-    cfg = build_config_from_request(study_req)
-    events_frame, _ = resolve_events_for_request(study_req)
-    rng = np.random.default_rng(cfg.seed)
-    filtered, prices, market, _sim, _loaded, _screened = _load_inputs(
-        cfg,
-        rng,
-        study_req.industries,
-        study_req.event_types,
-        events_frame=events_frame,
-    )
-    filtered, industry_frame, factors_frame, _notes = apply_builtin(cfg, filtered, None, None)
-    est = estimate_events(
-        filtered,
-        prices,
-        market,
-        estimation_window=cfg.estimation_window,
-        event_windows=list(cfg.event_windows),
-        path_window=cfg.path_window,
-        regression_window=cfg.regression_window,
-        model=cfg.model,
-        min_estimation_obs=cfg.min_estimation_obs,
-        require_complete_window=cfg.require_complete_window,
-        industry_frame=industry_frame,
-        factors_frame=factors_frame,
-        market_lags=int(cfg.market_lags or 0),
-        drop_event_day_limit=bool(cfg.drop_event_day_limit),
-    )
-    suffix = window_suffix(*cfg.regression_window)
-    actual = float(est.events[f"car_{suffix}"].mean())
-    events_for_placebo = winsorize_events(est.events, float(cfg.winsorize)) if float(cfg.winsorize or 0) > 0 else est.events
-    placebos_raw = run_placebos(
-        events_for_placebo,
-        prices,
-        market,
-        cfg,
-        actual,
-        rng,
-        industry_frame=industry_frame,
-        factors_frame=factors_frame,
-    )
+    try:
+        cfg = build_config_from_request(study_req)
+        events_frame, _ = resolve_events_for_request(study_req)
+        factors_frame = pd.DataFrame(study_req.factors) if study_req.factors else None
+        rng = np.random.default_rng(cfg.seed)
+        filtered, prices, market, simulated, _loaded, _screened = _load_inputs(
+            cfg,
+            rng,
+            study_req.industries,
+            study_req.event_types,
+            events_frame=events_frame,
+        )
+        industry_frame = None
+        if simulated:
+            if cfg.model == "industry":
+                industry_frame = simulate_industry_frame(filtered, market, cfg.seed)
+            if factors_frame is None and cfg.model in {"ff3", "ff5", "carhart"}:
+                factors_frame = simulate_factors_frame(market, cfg.seed)
+        filtered, industry_frame, factors_frame, _notes = apply_builtin(
+            cfg, filtered, industry_frame, factors_frame
+        )
+        compute_windows = list(cfg.event_windows)
+        if cfg.anticipation_window is not None and tuple(cfg.anticipation_window) not in compute_windows:
+            compute_windows.append(tuple(cfg.anticipation_window))
+        est = estimate_events(
+            filtered,
+            prices,
+            market,
+            estimation_window=cfg.estimation_window,
+            event_windows=compute_windows,
+            path_window=cfg.path_window,
+            regression_window=cfg.regression_window,
+            model=cfg.model,
+            min_estimation_obs=cfg.min_estimation_obs,
+            require_complete_window=cfg.require_complete_window,
+            industry_frame=industry_frame,
+            factors_frame=factors_frame,
+            market_lags=int(cfg.market_lags or 0),
+            drop_event_day_limit=bool(cfg.drop_event_day_limit),
+        )
+        suffix = window_suffix(*cfg.regression_window)
+        actual = float(est.events[f"car_{suffix}"].mean())
+        events_for_placebo = (
+            winsorize_events(est.events, float(cfg.winsorize))
+            if float(cfg.winsorize or 0) > 0
+            else est.events
+        )
+        anticipation = None
+        if cfg.anticipation_window is not None and not est.events.empty:
+            r_bar = mean_residual_correlation(
+                est.panel, events_for_placebo["event_id"], cfg.rbar_min_periods
+            )
+            anticipation = summarize_window(
+                events_for_placebo,
+                est.panel,
+                tuple(cfg.anticipation_window),
+                window_suffix(*cfg.anticipation_window),
+                estimation_window=cfg.estimation_window,
+                model=cfg.model,
+                r_bar=r_bar,
+                min_share=cfg.portfolio_min_share,
+            )
+        placebos_raw = run_placebos(
+            events_for_placebo,
+            prices,
+            market,
+            cfg,
+            actual,
+            rng,
+            industry_frame=industry_frame,
+            factors_frame=factors_frame,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     scale = float(cfg.return_scale or 100.0)
     placebos = serialize_placebos(placebos_raw, scale)
 
@@ -446,7 +539,7 @@ def run_study_placebo(slug: str, req: PlaceboRequest | None = None) -> dict[str,
         group_bars=payload["group_bars"],
         event_panel=payload["event_panel"],
         placebos=placebos,
-        anticipation=None,
+        anticipation=anticipation,
         scale=scale,
     )
     payload = sanitize_json(payload)
@@ -478,6 +571,7 @@ def get_saved_report(slug: str) -> dict[str, Any]:
         "created_at": rep["created_at"],
         "payload": rep["payload"],
         "robustness": rep.get("robustness"),
+        "request": rep.get("request"),
     }
 
 
@@ -503,6 +597,7 @@ def download_report_artifact(slug: str, kind: str) -> Response:
             study_req = StudyRunRequest(**raw_req)
             cfg = build_config_from_request(study_req)
             events_frame, _ = resolve_events_for_request(study_req)
+            factors_frame = pd.DataFrame(study_req.factors) if study_req.factors else None
             with tempfile.TemporaryDirectory() as tmp:
                 res = run_study(
                     cfg,
@@ -512,6 +607,7 @@ def download_report_artifact(slug: str, kind: str) -> Response:
                     run_placebo=bool(study_req.run_placebo and study_req.placebo_draws > 0),
                     export=True,
                     events_frame=events_frame,
+                    factors_frame=factors_frame,
                     output_dir=Path(tmp),
                 )
                 data = build_zip(res)
@@ -559,6 +655,18 @@ def download_report_artifact(slug: str, kind: str) -> Response:
             content=combined.encode("utf-8"),
             media_type="application/x-tex; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{safe_name}_tables.tex"'},
+        )
+
+    if kind == "factor_template":
+        csv_text = (
+            "date,mkt,smb,hml,rmw,cma,umd,rf\n"
+            "2023-07-12,0.0042,-0.0015,0.0021,0.0008,0.0004,-0.0011,0.00007\n"
+            "2023-07-13,0.0118,0.0034,-0.0019,0.0012,-0.0006,0.0025,0.00007\n"
+        )
+        return Response(
+            content=csv_text.encode("utf-8-sig"),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote('ashare_factors_template.csv')}"},
         )
 
     if kind == "template":

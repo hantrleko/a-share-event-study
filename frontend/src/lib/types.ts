@@ -27,6 +27,7 @@ export interface StudyRunRequest {
   source: SourceKind;
   title?: string;
   events?: Record<string, unknown>[];
+  factors?: Record<string, unknown>[] | null;
   market_mode: MarketMode;
   model: ModelKind;
   benchmark: string;
@@ -325,4 +326,14 @@ export interface RecentReportItem {
   stars: string;
   model: string;
   simulated: boolean;
+}
+
+export interface FactorUploadResponse {
+  filename: string;
+  rows: number;
+  start: string;
+  end: string;
+  columns: string[];
+  supported_models: ModelKind[];
+  factors: Record<string, unknown>[];
 }

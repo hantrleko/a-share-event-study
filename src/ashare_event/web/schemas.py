@@ -22,6 +22,7 @@ class StudyRunRequest(BaseModel):
     source: SourceKind = "demo_showcase"
     title: str | None = None
     events: list[dict[str, Any]] | None = None
+    factors: list[dict[str, Any]] | None = None
     market_mode: MarketMode = "demo"
     model: ModelKind = "market"
     benchmark: str = "000300"

@@ -153,7 +153,10 @@ def event_cars(
 
 def _mean_of(values: np.ndarray, attempted: int) -> float:
     finite = values[np.isfinite(values)]
-    if attempted <= 0 or finite.size < max(5, int(0.5 * attempted)):
+    if attempted <= 0:
+        return np.nan
+    required = max(min(5, attempted), int(np.ceil(0.5 * attempted)))
+    if finite.size < required:
         return np.nan
     return float(finite.mean())
 
@@ -176,6 +179,18 @@ def placebo_sentence(language: str, mode: str, pack: dict, scale: float) -> str:
             return "This placebo did not produce enough draws. That is not evidence of an effect."
         return "这次安慰剂没有凑够可用的抽取。这不能当成有效应的证据。"
     actual = float(pack["actual"]) * scale
+    nulls = np.asarray(pack.get("nulls", []), dtype=float)
+    finite_nulls = nulls[np.isfinite(nulls)]
+    if mode == "in_space" and finite_nulls.size > 1 and float(np.std(finite_nulls)) < 1e-12:
+        if language == "en":
+            return (
+                f"All events share the same trading date under a common benchmark, so cross-sectional permutation "
+                f"preserves the equal-weighted mean CAR ({actual:.3f}). Refer to the in-time placebo instead."
+            )
+        return (
+            f"样本事件落在同一交易日且共用同一市场基准，截面重配不改变等权平均 CAR（恒为 {actual:.3f} 个百分点），"
+            "请以时间安慰剂（In-Time）分布为准。"
+        )
     pct = float(pack["percentile"])
     p_value = float(pack["p_value"])
     if language == "en":

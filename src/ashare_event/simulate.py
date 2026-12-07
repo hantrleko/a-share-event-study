@@ -72,3 +72,47 @@ def simulate(cfg: StudyConfig, rng: np.random.Generator) -> tuple[pd.DataFrame, 
     events = load_events(pd.DataFrame(rows))
     prices = pd.concat(price_frames, ignore_index=True)
     return events, prices, market
+
+
+def simulate_industry_frame(events: pd.DataFrame, market: pd.DataFrame, seed: int) -> pd.DataFrame:
+    """Deterministic simulated industry index series for demo mode."""
+    rng = np.random.default_rng(int(seed) + 101)
+    ordered = market.sort_values("date").drop_duplicates("date").reset_index(drop=True)
+    dates = pd.to_datetime(ordered["date"]).dt.normalize()
+    mkt_ret = ordered["close"].pct_change().fillna(0.0).to_numpy(dtype=float)
+    names = sorted(
+        {str(v).strip() for v in events.get("industry", pd.Series(dtype=str)).dropna() if str(v).strip()}
+    )
+    if not names:
+        names = ["银行", "电子", "医药", "公用事业"]
+    pieces = []
+    for idx, name in enumerate(names):
+        beta_ind = 0.85 + 0.1 * (idx % 4)
+        noise = rng.normal(0.0, 0.004, size=len(dates))
+        noise[0] = 0.0
+        ind_ret = beta_ind * mkt_ret + noise
+        closes = 1000.0 * np.cumprod(1.0 + ind_ret)
+        pieces.append(pd.DataFrame({"industry": name, "date": dates, "close": closes}))
+    return pd.concat(pieces, ignore_index=True)
+
+
+def simulate_factors_frame(market: pd.DataFrame, seed: int) -> pd.DataFrame:
+    """Deterministic simulated daily factor returns (mkt, smb, hml, rmw, cma, umd, rf) for demo mode."""
+    rng = np.random.default_rng(int(seed) + 202)
+    ordered = market.sort_values("date").drop_duplicates("date").reset_index(drop=True)
+    dates = pd.to_datetime(ordered["date"]).dt.normalize()
+    n = len(dates)
+    rf = np.full(n, 0.00008)
+    mkt_raw = ordered["close"].pct_change().fillna(0.0).to_numpy(dtype=float)
+    return pd.DataFrame(
+        {
+            "date": dates,
+            "mkt": mkt_raw - rf,
+            "smb": rng.normal(0.0001, 0.005, size=n),
+            "hml": rng.normal(0.0001, 0.0045, size=n),
+            "rmw": rng.normal(0.00005, 0.0038, size=n),
+            "cma": rng.normal(0.00005, 0.0035, size=n),
+            "umd": rng.normal(0.0001, 0.0055, size=n),
+            "rf": rf,
+        }
+    )

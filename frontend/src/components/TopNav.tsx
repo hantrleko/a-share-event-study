@@ -10,6 +10,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useState } from 'react';
+import { copyTextWithFallback } from '../lib/api';
 import type { ColorConvention, ThemeMode, ViewMode } from '../lib/types';
 
 interface TopNavProps {
@@ -44,11 +45,11 @@ export function TopNav({
   const handleCopyShare = async () => {
     if (!slug) return;
     const url = `${window.location.origin}/r/${slug}`;
-    try {
-      await navigator.clipboard.writeText(url);
+    const ok = await copyTextWithFallback(url);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
-    } catch {
+    } else {
       window.open(url, '_blank');
     }
   };

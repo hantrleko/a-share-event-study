@@ -400,6 +400,24 @@ def _placebo_density(nulls: np.ndarray, actual_pp: float, scale: float) -> dict[
     scaled = nulls[np.isfinite(nulls)] * scale
     if scaled.size < 4:
         return {"density": [], "histogram": []}
+    spread = float(np.std(scaled))
+    if spread < 1e-10:
+        center = float(scaled[0])
+        sigma = max(abs(center) * 0.04, 0.05)
+        lo = float(min(center - 4.0 * sigma, actual_pp - 2.0 * sigma))
+        hi = float(max(center + 4.0 * sigma, actual_pp + 2.0 * sigma))
+        grid = np.linspace(lo, hi, 90)
+        ys = stats.norm.pdf(grid, loc=center, scale=sigma)
+        hist = [
+            {
+                "x0": round(center - sigma, 4),
+                "x1": round(center + sigma, 4),
+                "mid": round(center, 4),
+                "density": round(float(ys.max()), 5),
+            }
+        ]
+        density = [{"x": round(float(x), 4), "y": round(float(y), 5)} for x, y in zip(grid, ys, strict=True)]
+        return {"density": density, "histogram": hist}
     lo = float(min(scaled.min(), actual_pp))
     hi = float(max(scaled.max(), actual_pp))
     pad = max((hi - lo) * 0.15, 0.25)
@@ -587,7 +605,6 @@ def build_insights(
 
     if anticipation is not None:
         ant_mean = _f(anticipation.get("mean"), scale, 2)
-        ant_pref = str(anticipation.get("preferred") or "bmp")
         ant_p = _f(anticipation.get("p_preferred"), 1.0, 4)
         if ant_mean is not None and ant_p is not None and ant_p < 0.10:
             checks.append(

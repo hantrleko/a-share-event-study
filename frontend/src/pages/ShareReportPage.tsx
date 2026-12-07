@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
+  AlertCircle,
   ArrowLeft,
   BarChart2,
   Calculator,
@@ -8,6 +9,7 @@ import {
   GitBranch,
   LineChart,
   Loader2,
+  X,
 } from 'lucide-react';
 import { InsightsBanner } from '../components/InsightsBanner';
 import { KpiGrid } from '../components/KpiGrid';
@@ -32,7 +34,11 @@ type ResultTab = 'path' | 'drilldown' | 'robustness' | 'econometrics' | 'deliver
 export function ShareReportPage() {
   const { slug = '' } = useParams<{ slug: string }>();
   const [viewMode, setViewMode] = useState<ViewMode>('research');
-  const [theme, setTheme] = useState<ThemeMode>('light');
+  const [theme, setTheme] = useState<ThemeMode>(() =>
+    typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'dark'
+      ? 'dark'
+      : 'light',
+  );
   const [convention, setConvention] = useState<ColorConvention>('ashare');
   const [activeTab, setActiveTab] = useState<ResultTab>('path');
 
@@ -43,6 +49,7 @@ export function ShareReportPage() {
   const [loadingRobustness, setLoadingRobustness] = useState(false);
   const [loadingPlacebo, setLoadingPlacebo] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -76,9 +83,12 @@ export function ShareReportPage() {
   const handleTriggerRobustness = async () => {
     if (!payload) return;
     setLoadingRobustness(true);
+    setActionError(null);
     try {
       const rob = await triggerRobustness(payload.meta.slug);
       setRobustness(rob);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '稳健性重估失败');
     } finally {
       setLoadingRobustness(false);
     }
@@ -87,9 +97,12 @@ export function ShareReportPage() {
   const handleTriggerPlacebo = async () => {
     if (!payload) return;
     setLoadingPlacebo(true);
+    setActionError(null);
     try {
       const res = await triggerPlacebo(payload.meta.slug, 100);
       setPayload((prev) => (prev ? { ...prev, placebos: res.placebos, kpis: res.kpis, insights: res.insights } : prev));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '安慰剂检验失败');
     } finally {
       setLoadingPlacebo(false);
     }
@@ -143,6 +156,25 @@ export function ShareReportPage() {
           </div>
         ) : payload ? (
           <>
+            {actionError && (
+              <div
+                className="no-print flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs"
+                style={{
+                  backgroundColor: 'rgba(220, 38, 38, 0.08)',
+                  borderColor: 'rgba(220, 38, 38, 0.28)',
+                  color: '#dc2626',
+                }}
+              >
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  <span>{actionError}</span>
+                </div>
+                <button type="button" onClick={() => setActionError(null)} aria-label="关闭错误提示">
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            )}
+
             <InsightsBanner payload={payload} viewMode={viewMode} />
             <KpiGrid payload={payload} viewMode={viewMode} theme={theme} convention={convention} />
 
@@ -180,6 +212,7 @@ export function ShareReportPage() {
                 theme={theme}
                 convention={convention}
                 excludedIds={excludedIds}
+                onResetExclusions={() => setExcludedIds(new Set())}
               />
             )}
 

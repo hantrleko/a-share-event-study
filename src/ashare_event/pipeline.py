@@ -48,7 +48,7 @@ from ashare_event.placebo import run_placebos
 from ashare_event.regression import fit_car_regressions, regression_covariates
 from ashare_event.returns import add_peer_count, estimate_events, winsorize_events
 from ashare_event.schema import read_events_csv
-from ashare_event.simulate import simulate
+from ashare_event.simulate import simulate, simulate_factors_frame, simulate_industry_frame
 from ashare_event.specs import spec_row, spec_table, spec_tex
 from ashare_event.tables import (
     DROP_LABELS,
@@ -353,6 +353,12 @@ def run_study(
         fetch_stats=fetch_stats,
     )
     from ashare_event.reference import apply_builtin
+
+    if simulated:
+        if industry_frame is None and cfg.model == "industry":
+            industry_frame = simulate_industry_frame(filtered, market, cfg.seed)
+        if factors_frame is None and cfg.model in {"ff3", "ff5", "carhart"}:
+            factors_frame = simulate_factors_frame(market, cfg.seed)
 
     filtered, industry_frame, factors_frame, reference_notes = apply_builtin(
         cfg,

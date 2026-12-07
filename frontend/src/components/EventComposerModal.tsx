@@ -8,6 +8,7 @@ interface EventComposerModalProps {
   initialEvents: Record<string, unknown>[];
   initialTitle: string;
   onClose: () => void;
+  onSaveOnly?: (events: Record<string, unknown>[], title: string) => void;
   onApplyAndRun: (events: Record<string, unknown>[], title: string, useAkshare: boolean) => void;
 }
 
@@ -56,6 +57,7 @@ export function EventComposerModal({
   initialEvents,
   initialTitle,
   onClose,
+  onSaveOnly,
   onApplyAndRun,
 }: EventComposerModalProps) {
   const [rows, setRows] = useState<Record<string, unknown>[]>(initialEvents);
@@ -206,7 +208,11 @@ export function EventComposerModal({
                   type="file"
                   accept=".csv,.txt,.parquet,.dta,.xlsx"
                   className="hidden"
-                  onChange={(e) => handleFileUpload(e.target.files?.[0] || null)}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] || null;
+                    e.currentTarget.value = '';
+                    void handleFileUpload(f);
+                  }}
                 />
               </label>
               <a
@@ -399,6 +405,17 @@ export function EventComposerModal({
             >
               取消
             </button>
+            {onSaveOnly && (
+              <button
+                type="button"
+                disabled={!audit?.can_run}
+                onClick={() => onSaveOnly(rows, title)}
+                className="ef-btn border px-3 py-1.5 text-xs font-medium"
+                style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+              >
+                仅保存事件表
+              </button>
+            )}
             <button
               type="button"
               disabled={!audit?.can_run}

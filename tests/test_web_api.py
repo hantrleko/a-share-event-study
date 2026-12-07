@@ -172,3 +172,118 @@ def test_akshare_study_run_invokes_four_arg_on_download(
     body = res.json()
     assert body["status"] == "complete"
     assert body["payload"]["kpis"]["n_events"] == 2
+
+
+def test_small_sample_placebo_all_demo_models_and_factor_upload(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import numpy as np
+    import pandas as pd
+
+    from ashare_event import market as market_mod
+
+    # 1. All 6 models work in demo mode
+    for model_id in ("market", "market_adjusted", "industry", "ff3", "ff5", "carhart"):
+        r = client.post(
+            "/api/studies/run",
+            json={
+                "source": "demo_showcase",
+                "market_mode": "demo",
+                "model": model_id,
+                "run_placebo": False,
+                "placebo_draws": 0,
+            },
+        )
+        assert r.status_code == 200, f"{model_id} failed: {r.text}"
+        assert r.json()["payload"]["kpis"]["n_events"] == 48
+
+    # 2. Small-sample (N=4) common-day AKShare run + placebo + factor upload
+    dates = pd.bdate_range("2021-01-04", periods=750)
+    rng = np.random.default_rng(7)
+    mkt_ret = rng.normal(0.0002, 0.01, size=len(dates))
+    mkt_ret[0] = 0.0
+    market_df = pd.DataFrame({"date": dates, "close": 4000.0 * np.cumprod(1.0 + mkt_ret)})
+
+    def fake_fetch_stock(code: str, start: str, end: str, adjust: str) -> pd.DataFrame:
+        local_rng = np.random.default_rng(int(code))
+        ret = mkt_ret + local_rng.normal(0.0, 0.012, size=len(dates))
+        ret[0] = 0.0
+        return pd.DataFrame({"code": code, "date": dates, "close": 15.0 * np.cumprod(1.0 + ret)})
+
+    monkeypatch.setenv("ASHARE_RAW_DIR", str(tmp_path / "raw_small"))
+    monkeypatch.setattr(market_mod, "fetch_stock", fake_fetch_stock)
+    monkeypatch.setattr(market_mod, "fetch_index", lambda *_a, **_kw: market_df.copy())
+
+    four_res = client.post(
+        "/api/studies/run",
+        json={
+            "source": "esg_guide_20240412",
+            "market_mode": "akshare",
+            "model": "market",
+            "run_placebo": True,
+            "placebo_draws": 20,
+            "events": [
+                {"code": "600519", "event_date": "2023-07-13", "firm_name": "贵州茅台", "industry": "食品饮料"},
+                {"code": "601318", "event_date": "2023-07-13", "firm_name": "中国平安", "industry": "非银金融"},
+                {"code": "600900", "event_date": "2023-07-13", "firm_name": "长江电力", "industry": "公用事业"},
+                {"code": "601012", "event_date": "2023-07-13", "firm_name": "隆基绿能", "industry": "电力设备"},
+            ],
+        },
+    )
+    assert four_res.status_code == 200, four_res.text
+    four_body = four_res.json()
+    placebos = four_body["payload"]["placebos"]
+    assert placebos["in_time"]["draws"] > 0
+    assert placebos["in_time"]["p_value"] is not None
+    assert len(placebos["in_time"]["density"]) > 10
+    assert len(placebos["in_space"]["density"]) > 10
+    assert four_body["payload"]["kpis"]["placebo_p_min"] is not None
+
+    # Saved report includes request metadata
+    saved = client.get(f"/api/reports/{four_body['slug']}")
+    assert saved.status_code == 200
+    assert saved.json()["request"]["source"] == "esg_guide_20240412"
+
+    # Factor template download & factor CSV upload -> ff5 run in akshare mode
+    tpl = client.get(f"/api/reports/{four_body['slug']}/download/factor_template")
+    assert tpl.status_code == 200
+    assert "mkt,smb,hml" in tpl.text
+
+    factor_csv = pd.DataFrame(
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "mkt": mkt_ret,
+            "smb": rng.normal(0.0, 0.005, size=len(dates)),
+            "hml": rng.normal(0.0, 0.005, size=len(dates)),
+            "rmw": rng.normal(0.0, 0.004, size=len(dates)),
+            "cma": rng.normal(0.0, 0.004, size=len(dates)),
+            "umd": rng.normal(0.0, 0.005, size=len(dates)),
+            "rf": np.full(len(dates), 0.00008),
+        }
+    ).to_csv(index=False)
+
+    up = client.post(
+        "/api/factors/upload",
+        files={"file": ("factors.csv", factor_csv.encode("utf-8"), "text/csv")},
+    )
+    assert up.status_code == 200, up.text
+    up_data = up.json()
+    assert set(up_data["supported_models"]) == {"ff3", "ff5", "carhart"}
+
+    ff5_res = client.post(
+        "/api/studies/run",
+        json={
+            "source": "custom",
+            "market_mode": "akshare",
+            "model": "ff5",
+            "factors": up_data["factors"],
+            "run_placebo": False,
+            "placebo_draws": 0,
+            "events": [
+                {"code": "600519", "event_date": "2023-07-13", "firm_name": "贵州茅台", "industry": "食品饮料"},
+                {"code": "601318", "event_date": "2023-07-13", "firm_name": "中国平安", "industry": "非银金融"},
+            ],
+        },
+    )
+    assert ff5_res.status_code == 200, ff5_res.text
+    assert ff5_res.json()["payload"]["kpis"]["n_events"] == 2

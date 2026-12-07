@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   BarChart2,
@@ -9,7 +9,7 @@ import {
   Loader2,
   X,
 } from 'lucide-react';
-import { ControlSidebar } from '../components/ControlSidebar';
+import { ControlSidebar, type FactorMetaInfo } from '../components/ControlSidebar';
 import { EventComposerModal } from '../components/EventComposerModal';
 import { InsightsBanner } from '../components/InsightsBanner';
 import { KpiGrid } from '../components/KpiGrid';
@@ -28,14 +28,17 @@ import {
   runStudyWithProgress,
   triggerPlacebo,
   triggerRobustness,
+  uploadFactorsFile,
 } from '../lib/api';
 import { applyThemeWithSuppression } from '../lib/theme';
 import type {
   ColorConvention,
+  MarketMode,
   PresetItem,
   RecentReportItem,
   RobustnessPayload,
   RunPayload,
+  SourceKind,
   StudyRunRequest,
   ThemeMode,
   ViewMode,
@@ -68,9 +71,16 @@ const DEFAULT_REQUEST: StudyRunRequest = {
   two_way_cluster: true,
 };
 
+function readInitialTheme(): ThemeMode {
+  if (typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'dark') {
+    return 'dark';
+  }
+  return 'light';
+}
+
 export function WorkspacePage() {
   const [viewMode, setViewMode] = useState<ViewMode>('research');
-  const [theme, setTheme] = useState<ThemeMode>('light');
+  const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [convention, setConvention] = useState<ColorConvention>('ashare');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [activeTab, setActiveTab] = useState<ResultTab>('path');
@@ -80,6 +90,9 @@ export function WorkspacePage() {
   const [request, setRequest] = useState<StudyRunRequest>(DEFAULT_REQUEST);
   const [editableEvents, setEditableEvents] = useState<Record<string, unknown>[]>([]);
   const [composerOpen, setComposerOpen] = useState(false);
+
+  const [factorMeta, setFactorMeta] = useState<FactorMetaInfo | null>(null);
+  const [uploadingFactor, setUploadingFactor] = useState(false);
 
   const [payload, setPayload] = useState<RunPayload | null>(null);
   const [robustness, setRobustness] = useState<RobustnessPayload | null>(null);
@@ -92,12 +105,61 @@ export function WorkspacePage() {
   const [loadingPlacebo, setLoadingPlacebo] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const loadSavedSlug = useCallback(async (slug: string) => {
-    const rep = await fetchReport(slug);
-    setPayload(rep.payload);
-    setRobustness(rep.robustness);
-    setExcludedIds(new Set());
+  const runSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const tabsNavRef = useRef<HTMLElement | null>(null);
+
+  const cancelInFlightRun = useCallback(() => {
+    runSeqRef.current += 1;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setRunning(false);
+    setProgress(null);
   }, []);
+
+  const loadSavedSlug = useCallback(
+    async (slug: string, syncControls = true) => {
+      cancelInFlightRun();
+      setErrorMsg(null);
+      try {
+        const rep = await fetchReport(slug);
+        setPayload(rep.payload);
+        setRobustness(rep.robustness);
+        setExcludedIds(new Set());
+        if (syncControls) {
+          const savedReq = rep.request;
+          const meta = rep.payload.meta;
+          const src = ((savedReq?.source || meta.source || 'demo_showcase') as SourceKind);
+          const nextReq: StudyRunRequest = {
+            ...DEFAULT_REQUEST,
+            ...(savedReq || {}),
+            source: src,
+            title: savedReq?.title || meta.title,
+            market_mode: (savedReq?.market_mode || (meta.simulated ? 'demo' : 'akshare')) as MarketMode,
+            model: savedReq?.model || meta.model,
+            benchmark: savedReq?.benchmark || meta.benchmark,
+            adjust: savedReq?.adjust || meta.adjust,
+          };
+          setRequest((prev) => ({
+            ...nextReq,
+            factors: nextReq.factors ?? prev.factors,
+          }));
+          if (Array.isArray(savedReq?.events) && savedReq.events.length > 0) {
+            setEditableEvents(savedReq.events);
+          } else if (src !== 'custom') {
+            fetchPresetEvents(src)
+              .then((evRes) => setEditableEvents(evRes.events))
+              .catch(() => {});
+          }
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : '加载历史报告失败');
+      }
+    },
+    [cancelInFlightRun],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -138,32 +200,54 @@ export function WorkspacePage() {
   };
 
   const executeRun = async (reqToRun: StudyRunRequest) => {
+    cancelInFlightRun();
+    const seq = runSeqRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setRunning(true);
     setErrorMsg(null);
     setProgress({ label: '初始化计算引擎...', pct: 8 });
     try {
-      const { slug, payload: nextPayload } = await runStudyWithProgress(reqToRun, (info) =>
-        setProgress(info),
+      const { slug, payload: nextPayload } = await runStudyWithProgress(
+        reqToRun,
+        (info) => {
+          if (runSeqRef.current === seq) setProgress(info);
+        },
+        controller.signal,
       );
+      if (runSeqRef.current !== seq) return;
       setPayload(nextPayload);
       setRobustness(null);
       setExcludedIds(new Set());
       const { reports } = await fetchRecentReports();
-      setRecentReports(reports);
+      if (runSeqRef.current === seq) {
+        setRecentReports(reports);
+      }
       void slug;
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '事件研究执行失败');
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (runSeqRef.current === seq) {
+        setErrorMsg(err instanceof Error ? err.message : '事件研究执行失败');
+      }
     } finally {
-      setRunning(false);
-      setProgress(null);
+      if (runSeqRef.current === seq) {
+        setRunning(false);
+        setProgress(null);
+        abortRef.current = null;
+      }
     }
   };
 
   const handleSelectPreset = async (preset: PresetItem) => {
+    cancelInFlightRun();
+    const seq = runSeqRef.current;
     setErrorMsg(null);
+
     if (preset.id === 'demo_showcase') {
       const nextReq: StudyRunRequest = {
         ...DEFAULT_REQUEST,
+        factors: request.factors,
         source: 'demo_showcase',
         title: preset.title,
         market_mode: 'demo',
@@ -171,30 +255,117 @@ export function WorkspacePage() {
       setRequest(nextReq);
       try {
         const evRes = await fetchPresetEvents('demo_showcase');
+        if (runSeqRef.current !== seq) return;
         setEditableEvents(evRes.events);
-        await loadSavedSlug('showcase-demo-v3');
+        await loadSavedSlug('showcase-demo-v3', false);
       } catch {
-        await executeRun(nextReq);
+        if (runSeqRef.current === seq) {
+          await executeRun(nextReq);
+        }
       }
       return;
     }
 
+    // Update active highlight & running indicator in 0ms before fetching preset rows
+    const optimisticReq: StudyRunRequest = {
+      ...request,
+      source: preset.id,
+      title: preset.title,
+      market_mode: preset.market_mode,
+      model: preset.recommended_model,
+    };
+    setRequest(optimisticReq);
+    setRunning(true);
+    setProgress({ label: `载入「${preset.title}」样本...`, pct: 5 });
+
     try {
       const evRes = await fetchPresetEvents(preset.id);
+      if (runSeqRef.current !== seq) return;
       setEditableEvents(evRes.events);
       const nextReq: StudyRunRequest = {
-        ...request,
-        source: preset.id,
-        title: preset.title,
-        market_mode: preset.market_mode,
-        model: preset.recommended_model,
+        ...optimisticReq,
         events: evRes.events,
       };
       setRequest(nextReq);
       await executeRun(nextReq);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '预设加载失败');
+      if (runSeqRef.current === seq) {
+        setRunning(false);
+        setProgress(null);
+        setErrorMsg(err instanceof Error ? err.message : '预设加载失败');
+      }
     }
+  };
+
+  const handleSwitchMarketMode = async (nextMode: MarketMode) => {
+    if (nextMode === request.market_mode) return;
+    setErrorMsg(null);
+
+    if (nextMode === 'demo') {
+      const nextReq: StudyRunRequest = {
+        ...request,
+        source: 'demo_showcase',
+        title: 'A 股多行业事件研究旗舰示例',
+        market_mode: 'demo',
+        events: undefined,
+      };
+      setRequest(nextReq);
+      fetchPresetEvents('demo_showcase')
+        .then((evRes) => setEditableEvents(evRes.events))
+        .catch(() => {});
+      return;
+    }
+
+    // Switching from demo -> akshare: replace synthetic 000001..000048 codes with a real A-share preset
+    if (request.source === 'demo_showcase') {
+      const fallbackModel =
+        (request.model === 'ff3' || request.model === 'ff5' || request.model === 'carhart') &&
+        (!factorMeta || !factorMeta.supported_models.includes(request.model))
+          ? 'market'
+          : request.model;
+      try {
+        const evRes = await fetchPresetEvents('ai_policy_20230713');
+        setEditableEvents(evRes.events);
+        setRequest((prev) => ({
+          ...prev,
+          source: 'ai_policy_20230713',
+          title: '《生成式人工智能暂行办法》政策冲击',
+          market_mode: 'akshare',
+          model: fallbackModel,
+          events: evRes.events,
+        }));
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : '切换实盘样本失败');
+      }
+      return;
+    }
+
+    setRequest({ ...request, market_mode: nextMode });
+  };
+
+  const handleUploadFactor = async (file: File) => {
+    setUploadingFactor(true);
+    setErrorMsg(null);
+    try {
+      const res = await uploadFactorsFile(file);
+      setFactorMeta({
+        filename: res.filename,
+        rows: res.rows,
+        start: res.start,
+        end: res.end,
+        supported_models: res.supported_models,
+      });
+      setRequest((prev) => ({ ...prev, factors: res.factors }));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '因子文件上传失败');
+    } finally {
+      setUploadingFactor(false);
+    }
+  };
+
+  const handleClearFactor = () => {
+    setFactorMeta(null);
+    setRequest((prev) => ({ ...prev, factors: null }));
   };
 
   const handleTriggerRobustness = async () => {
@@ -252,6 +423,13 @@ export function WorkspacePage() {
     setExcludedIds(next);
   };
 
+  const handleJumpToDeliverables = () => {
+    setActiveTab('deliverables');
+    requestAnimationFrame(() => {
+      tabsNavRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  };
+
   const tabs: { id: ResultTab; label: string; icon: typeof LineChart }[] = [
     { id: 'path', label: '收益路径与对比', icon: LineChart },
     { id: 'drilldown', label: '个股下钻与敏感性', icon: BarChart2 },
@@ -272,7 +450,7 @@ export function WorkspacePage() {
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((o) => !o)}
         slug={payload?.meta.slug}
-        onJumpToDeliverables={() => setActiveTab('deliverables')}
+        onJumpToDeliverables={handleJumpToDeliverables}
       />
 
       {/* Print-only Executive Tearsheet Header */}
@@ -298,12 +476,43 @@ export function WorkspacePage() {
         <PresetStrip
           presets={presets}
           activeSource={request.source}
+          running={running}
           onSelectPreset={handleSelectPreset}
           onOpenComposer={() => setComposerOpen(true)}
           recentReports={recentReports}
-          onLoadReport={(slug) => void loadSavedSlug(slug)}
+          onLoadReport={(slug) => void loadSavedSlug(slug, true)}
           activeSlug={payload?.meta.slug}
         />
+
+        {running && progress && (
+          <div
+            className="no-print mb-4 rounded-xl border px-4 py-2.5 text-xs shadow-sm"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--brand-accent)',
+            }}
+            role="status"
+            aria-live="polite"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 font-medium" style={{ color: 'var(--text-primary)' }}>
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin" style={{ color: 'var(--brand-accent)' }} />
+                <span>
+                  正在计算「{request.title || '事件研究'}」：{progress.label}
+                </span>
+              </div>
+              <span className="font-num font-semibold" style={{ color: 'var(--brand-accent)' }}>
+                {progress.pct}%
+              </span>
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-subtle)' }}>
+              <div
+                className="h-full rounded-full transition-[width] duration-200"
+                style={{ width: `${progress.pct}%`, backgroundColor: 'var(--brand-accent)' }}
+              />
+            </div>
+          </div>
+        )}
 
         {errorMsg && (
           <div
@@ -329,11 +538,16 @@ export function WorkspacePage() {
             <ControlSidebar
               request={request}
               onChange={setRequest}
+              onSwitchMarketMode={(m) => void handleSwitchMarketMode(m)}
               onRun={() => void executeRun(request)}
               onOpenComposer={() => setComposerOpen(true)}
               running={running}
               progress={progress}
               customCount={editableEvents.length}
+              factorMeta={factorMeta}
+              uploadingFactor={uploadingFactor}
+              onUploadFactor={(f) => void handleUploadFactor(f)}
+              onClearFactor={handleClearFactor}
             />
           )}
 
@@ -350,6 +564,7 @@ export function WorkspacePage() {
 
                 {/* Instant 0ms Navigation Tabs */}
                 <nav
+                  ref={tabsNavRef}
                   className="no-print flex flex-wrap gap-1.5 rounded-xl border p-1.5"
                   style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
                   aria-label="研究结果视图切换"
@@ -384,6 +599,7 @@ export function WorkspacePage() {
                     theme={theme}
                     convention={convention}
                     excludedIds={excludedIds}
+                    onResetExclusions={() => setExcludedIds(new Set())}
                   />
                 )}
 
@@ -450,6 +666,17 @@ export function WorkspacePage() {
         initialEvents={editableEvents}
         initialTitle={request.title || '自定义 A 股事件研究'}
         onClose={() => setComposerOpen(false)}
+        onSaveOnly={(events, title) => {
+          setComposerOpen(false);
+          setEditableEvents(events);
+          setRequest((prev) => ({
+            ...prev,
+            source: 'custom',
+            title: title || '自定义 A 股事件研究',
+            market_mode: 'akshare',
+            events,
+          }));
+        }}
         onApplyAndRun={(events, title, useAkshare) => {
           setComposerOpen(false);
           setEditableEvents(events);

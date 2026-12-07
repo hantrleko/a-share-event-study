@@ -1,25 +1,40 @@
-import { ChevronDown, ChevronRight, Edit3, Loader2, Play, SlidersHorizontal } from 'lucide-react';
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  Edit3,
+  Loader2,
+  Play,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import { useState } from 'react';
 import type { MarketMode, ModelKind, StudyRunRequest } from '../lib/types';
+
+export interface FactorMetaInfo {
+  filename: string;
+  rows: number;
+  start: string;
+  end: string;
+  supported_models: ModelKind[];
+}
 
 interface ControlSidebarProps {
   request: StudyRunRequest;
   onChange: (next: StudyRunRequest) => void;
+  onSwitchMarketMode: (mode: MarketMode) => void;
   onRun: () => void;
   onOpenComposer: () => void;
   running: boolean;
   progress: { label: string; pct: number } | null;
   customCount: number;
+  factorMeta: FactorMetaInfo | null;
+  uploadingFactor: boolean;
+  onUploadFactor: (file: File) => void;
+  onClearFactor: () => void;
 }
-
-const MODELS: { id: ModelKind; label: string; hint: string }[] = [
-  { id: 'market', label: '市场模型 (OLS)', hint: 'MacKinlay 标准' },
-  { id: 'market_adjusted', label: '市场调整', hint: 'Beta=1 基准' },
-  { id: 'industry', label: '申万行业基准', hint: '剔除行业 β' },
-  { id: 'ff3', label: 'CH3 三因子', hint: '需本地因子表' },
-  { id: 'ff5', label: '五因子', hint: '需自定义因子' },
-  { id: 'carhart', label: 'Carhart', hint: '动量四因子' },
-];
 
 const QUICK_CAR_WINDOWS: [number, number][] = [
   [-1, 1],
@@ -32,13 +47,33 @@ const QUICK_CAR_WINDOWS: [number, number][] = [
 export function ControlSidebar({
   request,
   onChange,
+  onSwitchMarketMode,
   onRun,
   onOpenComposer,
   running,
   progress,
   customCount,
+  factorMeta,
+  uploadingFactor,
+  onUploadFactor,
+  onClearFactor,
 }: ControlSidebarProps) {
   const [advOpen, setAdvOpen] = useState(false);
+
+  const isDemo = request.market_mode === 'demo';
+  const models: { id: ModelKind; label: string; hint: string }[] = [
+    { id: 'market', label: '市场模型 (OLS)', hint: 'MacKinlay 标准' },
+    { id: 'market_adjusted', label: '市场调整', hint: 'Beta=1 基准' },
+    { id: 'industry', label: '申万行业基准', hint: isDemo ? '内置模拟行业' : '申万一级实盘' },
+    { id: 'ff3', label: 'CH3 三因子', hint: isDemo ? '内置模拟三因子' : '需上传因子表' },
+    { id: 'ff5', label: '五因子', hint: isDemo ? '内置模拟五因子' : '需上传五因子' },
+    { id: 'carhart', label: 'Carhart', hint: isDemo ? '内置模拟四因子' : '需上传四因子' },
+  ];
+
+  const isFactorModel = request.model === 'ff3' || request.model === 'ff5' || request.model === 'carhart';
+  const requiresFactorUpload = !isDemo && isFactorModel;
+  const factorSupportsModel = Boolean(factorMeta && factorMeta.supported_models.includes(request.model));
+  const blockedByMissingFactor = requiresFactorUpload && !factorSupportsModel;
 
   const activeAdvancedCount =
     (request.run_placebo ? 1 : 0) +
@@ -92,7 +127,7 @@ export function ControlSidebar({
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => update({ market_mode: opt.id })}
+                onClick={() => onSwitchMarketMode(opt.id)}
                 className="ef-btn border px-2.5 py-1.5 text-xs"
                 style={{
                   backgroundColor: request.market_mode === opt.id ? 'var(--brand-accent-soft)' : 'var(--bg-subtle)',
@@ -182,7 +217,7 @@ export function ControlSidebar({
             正常收益基准模型
           </label>
           <div className="grid grid-cols-2 gap-1.5">
-            {MODELS.map((m) => {
+            {models.map((m) => {
               const active = request.model === m.id;
               return (
                 <button
@@ -208,6 +243,85 @@ export function ControlSidebar({
               );
             })}
           </div>
+
+          {requiresFactorUpload && (
+            <div
+              className="mt-2 rounded-xl border p-2.5 space-y-2 text-[11px]"
+              style={{
+                backgroundColor: factorSupportsModel ? 'rgba(5, 150, 105, 0.08)' : 'var(--bg-subtle)',
+                borderColor: factorSupportsModel ? 'rgba(5, 150, 105, 0.35)' : 'var(--border-subtle)',
+              }}
+            >
+              {factorMeta ? (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="inline-flex items-center gap-1 font-semibold" style={{ color: factorSupportsModel ? '#059669' : 'var(--warn-fg)' }}>
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{factorMeta.filename}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onClearFactor}
+                      className="ef-btn p-0.5 text-red-500"
+                      title="移除已上传因子表"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                  <div className="font-num text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    {factorMeta.rows} 个交易日 ({factorMeta.start} ~ {factorMeta.end})
+                  </div>
+                  {!factorSupportsModel && (
+                    <div style={{ color: 'var(--warn-fg)' }}>
+                      该文件未包含 {request.model === 'ff5' ? 'rmw / cma（五因子）' : 'umd（动量因子）'} 列，请重新上传或改选 CH3 三因子。
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div style={{ color: 'var(--text-secondary)' }}>
+                  实盘多因子模型需提供日频因子文件（含 <code className="font-num">date, mkt, smb, hml</code>
+                  {request.model === 'ff5' ? ', rmw, cma' : request.model === 'carhart' ? ', umd' : ''}）。
+                </div>
+              )}
+
+              <div className="flex items-center gap-1.5">
+                <label
+                  className="ef-btn flex-1 cursor-pointer border px-2 py-1 text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  {uploadingFactor ? <Loader2 className="h-3 w-3 animate-spin" /> : <Upload className="h-3 w-3" />}
+                  <span>{factorMeta ? '更换因子表' : '上传因子表 (CSV/XLSX)'}</span>
+                  <input
+                    type="file"
+                    accept=".csv,.txt,.xlsx,.xls,.parquet,.dta"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.currentTarget.value = '';
+                      if (f) onUploadFactor(f);
+                    }}
+                  />
+                </label>
+                <a
+                  href="/api/reports/showcase-demo-v3/download/factor_template"
+                  className="ef-btn border px-2 py-1 text-[11px] no-underline"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                  title="下载标准因子表 CSV 模板"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>模板</span>
+                </a>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* 高级计量设定 */}
@@ -346,7 +460,7 @@ export function ControlSidebar({
           <button
             type="button"
             onClick={onRun}
-            disabled={running}
+            disabled={running || blockedByMissingFactor}
             className="ef-btn h-10 w-full text-xs font-semibold shadow-sm"
             style={{
               backgroundColor: 'var(--brand-primary)',
@@ -358,6 +472,8 @@ export function ControlSidebar({
                 <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.75} />
                 <span>计算引擎执行中...</span>
               </>
+            ) : blockedByMissingFactor ? (
+              <span>请先上传对应日频因子表</span>
             ) : (
               <>
                 <Play className="h-3.5 w-3.5 fill-current" strokeWidth={1.5} />

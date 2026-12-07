@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Check, Copy, ExternalLink, FileCode2, FileSpreadsheet, FileText, FolderArchive, Printer, Share2 } from 'lucide-react';
+import { copyTextWithFallback } from '../../lib/api';
 import type { RunPayload } from '../../lib/types';
 
 interface DeliverablesTabProps {
@@ -13,13 +14,16 @@ export function DeliverablesTab({ payload }: DeliverablesTabProps) {
   const latexEntries = Object.entries(payload.latex_tables || {});
   const [selectedTex, setSelectedTex] = useState<string>(latexEntries[0]?.[0] || '');
 
+  useEffect(() => {
+    const firstKey = Object.keys(payload.latex_tables || {})[0] || '';
+    setSelectedTex(firstKey);
+  }, [payload.meta.slug, payload.latex_tables]);
+
   const copyText = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextWithFallback(text);
+    if (ok) {
       setCopiedKey(key);
       setTimeout(() => setCopiedKey(null), 1600);
-    } catch {
-      // ignore
     }
   };
 

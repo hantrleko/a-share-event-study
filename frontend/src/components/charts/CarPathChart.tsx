@@ -1,8 +1,7 @@
-import { useMemo, useState } from 'react';
-import * as echarts from 'echarts';
-import type { EChartsCoreOption } from 'echarts';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ECharts, EChartsCoreOption } from 'echarts';
 import { Loader2, MousePointerClick, RotateCcw } from 'lucide-react';
-import { computeBrushWindow } from '../../lib/stats';
+import { computeBrushWindow, recomputeWithExclusions } from '../../lib/stats';
 import { getSemanticColors } from '../../lib/theme';
 import type { ColorConvention, RobustnessPayload, RunPayload, ThemeMode } from '../../lib/types';
 import { EChartBox } from './EChartBox';
@@ -17,6 +16,7 @@ interface CarPathChartProps {
   theme: ThemeMode;
   convention: ColorConvention;
   excludedIds: Set<string>;
+  onResetExclusions?: () => void;
 }
 
 export function CarPathChart({
@@ -27,13 +27,62 @@ export function CarPathChart({
   theme,
   convention,
   excludedIds,
+  onResetExclusions,
 }: CarPathChartProps) {
   const [subMode, setSubChartMode] = useState<SubChartMode>('overall');
   const [barDim, setBarDim] = useState<'industry' | 'event_type'>('industry');
   const [brushRange, setBrushRange] = useState<[number, number] | null>(null);
+  const [brushCursorOn, setBrushCursorOn] = useState(false);
+  const chartRef = useRef<ECharts | null>(null);
 
   const sem = getSemanticColors(theme, convention);
-  const days = useMemo(() => payload.path.map((p) => p.rel_day), [payload.path]);
+  const whatIf = useMemo(
+    () => (excludedIds.size > 0 ? recomputeWithExclusions(payload.event_panel, excludedIds) : null),
+    [payload.event_panel, excludedIds],
+  );
+  const activePath = useMemo(
+    () => (whatIf && whatIf.path.length > 0 ? whatIf.path : payload.path),
+    [whatIf, payload.path],
+  );
+  const days = useMemo(() => activePath.map((p) => p.rel_day), [activePath]);
+
+  const clearChartBrush = () => {
+    setBrushRange(null);
+    try {
+      chartRef.current?.dispatchAction({ type: 'brush', areas: [] });
+    } catch {
+      // ignore if chart not mounted
+    }
+  };
+
+  const toggleBrushCursor = (next?: boolean) => {
+    const target = next !== undefined ? next : !brushCursorOn;
+    setBrushCursorOn(target);
+    try {
+      chartRef.current?.dispatchAction({
+        type: 'takeGlobalCursor',
+        key: 'brush',
+        brushOption: target ? { brushType: 'lineX', brushMode: 'single' } : false,
+      });
+    } catch {
+      // ignore if chart not mounted
+    }
+  };
+
+  useEffect(() => {
+    setBrushRange(null);
+    setBrushCursorOn(false);
+    try {
+      chartRef.current?.dispatchAction({ type: 'brush', areas: [] });
+      chartRef.current?.dispatchAction({
+        type: 'takeGlobalCursor',
+        key: 'brush',
+        brushOption: false,
+      });
+    } catch {
+      // ignore
+    }
+  }, [payload.meta.slug]);
 
   const brushStats = useMemo(() => {
     if (!brushRange) return null;
@@ -56,11 +105,12 @@ export function CarPathChart({
 
   const option = useMemo<EChartsCoreOption>(() => {
     if (subMode === 'overall') {
-      const xLabels = payload.path.map((p) => String(p.rel_day));
-      const means = payload.path.map((p) => p.mean_car);
+      const xLabels = activePath.map((p) => String(p.rel_day));
+      const means = activePath.map((p) => p.mean_car);
       const zeroIdx = xLabels.indexOf('0');
+      const primarySeriesName = excludedIds.size > 0 ? 'What-If 平均 CAR (%)' : '平均 CAR (%)';
 
-      const bandData = payload.path.map((p, idx) => [
+      const bandData = activePath.map((p, idx) => [
         idx,
         p.ci_low ?? p.mean_car ?? 0,
         p.ci_high ?? p.mean_car ?? 0,
@@ -95,7 +145,7 @@ export function CarPathChart({
           z: 1,
         },
         {
-          name: '平均 CAR (%)',
+          name: primarySeriesName,
           type: 'line',
           data: means,
           smooth: 0.15,
@@ -122,6 +172,22 @@ export function CarPathChart({
         },
       ];
 
+      const legendNames = [primarySeriesName, '95% 置信区间'];
+      if (excludedIds.size > 0 && payload.path.length > 0) {
+        const origByDay = new Map(payload.path.map((p) => [String(p.rel_day), p.mean_car]));
+        series.push({
+          name: '原始全样本 CAR (%)',
+          type: 'line',
+          data: xLabels.map((d) => origByDay.get(d) ?? null),
+          smooth: 0.15,
+          symbol: 'none',
+          lineStyle: { width: 1.6, type: 'dashed', color: sem.axisLabel },
+          itemStyle: { color: sem.axisLabel },
+          z: 2,
+        });
+        legendNames.push('原始全样本 CAR (%)');
+      }
+
       return {
         backgroundColor: 'transparent',
         animationDuration: 280,
@@ -131,14 +197,16 @@ export function CarPathChart({
           borderColor: sem.gridLine,
           textStyle: { color: sem.text, fontSize: 12 },
           formatter: (items: any) => {
-            const pt = Array.isArray(items) ? items.find((i: any) => i.seriesName === '平均 CAR (%)') : null;
+            const pt = Array.isArray(items)
+              ? items.find((i: any) => i.seriesName === primarySeriesName)
+              : null;
             if (!pt) return '';
             const idx = pt.dataIndex;
-            const row = payload.path[idx];
+            const row = activePath[idx];
             if (!row) return '';
             return `<div style="font-family:JetBrains Mono,monospace;font-size:12px;">
               <div style="font-weight:600;margin-bottom:4px;">相对交易日 t = ${row.rel_day}</div>
-              <div>平均 CAR: <b>${row.mean_car !== null ? `${row.mean_car >= 0 ? '+' : ''}${row.mean_car.toFixed(3)}%` : '—'}</b></div>
+              <div>${primarySeriesName}: <b>${row.mean_car !== null ? `${row.mean_car >= 0 ? '+' : ''}${row.mean_car.toFixed(3)}%` : '—'}</b></div>
               <div>95% 区间: [${row.ci_low?.toFixed(2) ?? '—'}%, ${row.ci_high?.toFixed(2) ?? '—'}%]</div>
               <div>有效样本: ${row.n ?? '—'}</div>
             </div>`;
@@ -148,7 +216,7 @@ export function CarPathChart({
           top: 4,
           right: 90,
           textStyle: { color: sem.axisLabel, fontSize: 11 },
-          data: ['平均 CAR (%)', '95% 置信区间'],
+          data: legendNames,
         },
         toolbox: {
           right: 8,
@@ -373,9 +441,12 @@ export function CarPathChart({
       },
       series,
     };
-  }, [subMode, barDim, payload, robustness, sem, theme]);
+  }, [subMode, barDim, payload, activePath, excludedIds.size, robustness, sem, theme]);
 
   const handleSelectSubMode = (mode: SubChartMode) => {
+    if (mode !== 'overall' && brushCursorOn) {
+      toggleBrushCursor(false);
+    }
     setSubChartMode(mode);
     if (mode === 'multi_model' && !robustness && !loadingRobustness) {
       onTriggerRobustness();
@@ -444,12 +515,45 @@ export function CarPathChart({
         )}
 
         {subMode === 'overall' && (
-          <div className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-            <MousePointerClick className="h-3.5 w-3.5" style={{ color: 'var(--brand-accent)' }} strokeWidth={1.5} />
-            <span>可在图上或下方快捷框选任意区间，0ms 实时重算 CAR</span>
+          <div className="flex items-center gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+            <button
+              type="button"
+              onClick={() => toggleBrushCursor()}
+              className="ef-btn border px-2.5 py-1 text-xs"
+              style={{
+                backgroundColor: brushCursorOn ? 'var(--brand-accent-soft)' : 'var(--bg-subtle)',
+                borderColor: brushCursorOn ? 'var(--brand-accent)' : 'var(--border-subtle)',
+                color: brushCursorOn ? 'var(--brand-accent)' : 'var(--text-secondary)',
+              }}
+            >
+              <MousePointerClick className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span>{brushCursorOn ? '图上拖选已开启（拖拽选区间）' : '开启图上拖选'}</span>
+            </button>
           </div>
         )}
       </div>
+
+      {subMode === 'overall' && excludedIds.size > 0 && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
+          style={{ backgroundColor: 'var(--brand-accent-soft)', borderColor: 'var(--brand-accent)', color: 'var(--brand-accent)' }}
+        >
+          <span>
+            当前为 What-If 敏感性视图：已剔除 <b>{excludedIds.size}</b> 条样本（保留 N={whatIf?.n ?? 0}），主曲线已实时重算并与虚线全样本对照。
+          </span>
+          {onResetExclusions && (
+            <button
+              type="button"
+              onClick={onResetExclusions}
+              className="ef-btn border px-2 py-0.5 text-[11px]"
+              style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>恢复全样本</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Quick Brush-to-Compute bar for overall view */}
       {subMode === 'overall' && days.length > 0 && (
@@ -490,7 +594,7 @@ export function CarPathChart({
             {brushRange && (
               <button
                 type="button"
-                onClick={() => setBrushRange(null)}
+                onClick={clearChartBrush}
                 className="ef-btn px-1.5 py-0.5 text-[11px]"
                 style={{ color: 'var(--text-muted)' }}
                 title="清除框选"
@@ -518,7 +622,7 @@ export function CarPathChart({
             </div>
           ) : (
             <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              点击右上角框选图标或选择快捷窗口，即时洞察任意区间累计反应
+              点击「开启图上拖选」或选择快捷窗口，即时洞察任意区间累计反应
             </span>
           )}
         </div>
@@ -542,7 +646,14 @@ export function CarPathChart({
           </button>
         </div>
       ) : (
-        <EChartBox option={option} height={390} onBrushEnd={subMode === 'overall' ? handleBrushEvent : undefined} />
+        <EChartBox
+          option={option}
+          height={390}
+          onBrushEnd={subMode === 'overall' ? handleBrushEvent : undefined}
+          onChartReady={(inst) => {
+            chartRef.current = inst;
+          }}
+        />
       )}
     </div>
   );

@@ -1,9 +1,10 @@
-import { Clock, FileSpreadsheet, Plus, Sparkles } from 'lucide-react';
+import { Clock, FileSpreadsheet, Loader2, Plus, Sparkles } from 'lucide-react';
 import type { PresetItem, RecentReportItem, SourceKind } from '../lib/types';
 
 interface PresetStripProps {
   presets: PresetItem[];
   activeSource: SourceKind;
+  running?: boolean;
   onSelectPreset: (preset: PresetItem) => void;
   onOpenComposer: () => void;
   recentReports: RecentReportItem[];
@@ -14,6 +15,7 @@ interface PresetStripProps {
 export function PresetStrip({
   presets,
   activeSource,
+  running = false,
   onSelectPreset,
   onOpenComposer,
   recentReports,
@@ -82,10 +84,26 @@ export function PresetStrip({
                   {p.badge}
                 </span>
                 <span
-                  className="text-[10px] font-medium"
-                  style={{ color: p.simulated ? 'var(--warn-fg)' : 'var(--text-muted)' }}
+                  className="inline-flex items-center gap-1 text-[10px] font-medium"
+                  style={{
+                    color:
+                      running && isActive
+                        ? 'var(--brand-accent)'
+                        : p.simulated
+                          ? 'var(--warn-fg)'
+                          : 'var(--text-muted)',
+                  }}
                 >
-                  {p.simulated ? '离线模拟' : 'AKShare 实盘'}
+                  {running && isActive ? (
+                    <>
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span>计算中...</span>
+                    </>
+                  ) : p.simulated ? (
+                    '离线模拟'
+                  ) : (
+                    'AKShare 实盘'
+                  )}
                 </span>
               </div>
               <div className="mt-2">

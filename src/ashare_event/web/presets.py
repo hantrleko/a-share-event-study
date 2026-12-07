@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -13,15 +12,23 @@ import pandas as pd
 from ashare_event.bundle import build_zip
 from ashare_event.config import StudyConfig, clone_config, load_config, validate_windows, window_suffix
 from ashare_event.inference import mean_residual_correlation, summarize_window
+from ashare_event.market import resolve_raw_dir
 from ashare_event.pipeline import _load_inputs, run_study
-from ashare_event.reference import apply_builtin, load_case_events, load_case_summary, locate_ch3
+from ashare_event.reference import (
+    apply_builtin,
+    load_case_events,
+    load_case_summary,
+    load_ch3_factors,
+    load_sw_industry_frame,
+    locate_ch3,
+)
 from ashare_event.returns import estimate_events, winsorize_events
-from ashare_event.simulate import simulate
+from ashare_event.simulate import simulate, simulate_factors_frame, simulate_industry_frame
 from ashare_event.tables import stars
 from ashare_event.text_import import events_from_filing_text, read_filing_table
 from ashare_event.web.schemas import StudyRunRequest
 from ashare_event.web.serializer import MODEL_NAMES_ZH, sanitize_json, serialize_study_result
-from ashare_event.web.store import get_report, save_report, save_robustness
+from ashare_event.web.store import get_report, save_report
 
 SHOWCASE_SLUG = "showcase-demo-v3"
 
@@ -153,6 +160,7 @@ def compute_extended_robustness(
     cfg: StudyConfig,
     *,
     events_frame: pd.DataFrame | None = None,
+    factors_frame: pd.DataFrame | None = None,
     industries: list[str] | None = None,
     event_types: list[str] | None = None,
     include_ch3: bool = True,
@@ -168,7 +176,25 @@ def compute_extended_robustness(
         event_types,
         events_frame=events_frame,
     )
-    filtered, industry_frame, factors_frame, _notes = apply_builtin(cfg, filtered, None, None)
+    industry_frame = None
+    if simulated:
+        industry_frame = simulate_industry_frame(filtered, market, cfg.seed)
+        if factors_frame is None:
+            factors_frame = simulate_factors_frame(market, cfg.seed)
+    filtered, industry_frame, factors_frame, _notes = apply_builtin(
+        cfg, filtered, industry_frame, factors_frame
+    )
+    if not simulated and cfg.mode == "akshare":
+        if include_industry and industry_frame is None:
+            try:
+                filtered, industry_frame = load_sw_industry_frame(filtered, resolve_raw_dir(cfg.root))
+            except Exception:
+                industry_frame = None
+        if include_ch3 and factors_frame is None and locate_ch3() is not None:
+            try:
+                factors_frame = load_ch3_factors()
+            except Exception:
+                factors_frame = None
 
     scale = float(cfg.return_scale or 100.0)
     suffix = window_suffix(*cfg.regression_window)
