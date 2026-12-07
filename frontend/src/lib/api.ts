@@ -199,11 +199,11 @@ export async function runStudyWithProgress(
           cleanup();
           reject(new Error(String(msg.message || '计算失败')));
         }
-      } catch (err) {
+      } catch {
         if (!settled) {
           settled = true;
           cleanup();
-          reject(err instanceof Error ? err : new Error('进度流解析失败'));
+          pollJobUntilDone(jobId, onProgress, signal).then(resolve, reject);
         }
       }
     };

@@ -66,7 +66,14 @@ def create_app() -> FastAPI:
                 return FileResponse(str(candidate))
             index_file = dist_dir / "index.html"
             if index_file.exists():
-                return FileResponse(str(index_file))
+                return FileResponse(
+                    str(index_file),
+                    headers={
+                        "Cache-Control": "no-cache, no-store, must-revalidate",
+                        "Pragma": "no-cache",
+                        "Expires": "0",
+                    },
+                )
         return HTMLResponse(
             "<html><body style='font-family:sans-serif;padding:40px;'>"
             "<h2>EF Lab V3.0 API Server Running</h2>"

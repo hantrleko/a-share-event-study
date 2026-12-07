@@ -343,9 +343,9 @@ def run_study_endpoint(
 
     def _worker() -> None:
         try:
-            slug, _payload = _execute_study_sync(req, emit=_emit)
+            slug, payload = _execute_study_sync(req, emit=_emit)
             save_job(job_id, "complete", {"step": "complete", "label": "计算完成", "pct": 100}, slug=slug)
-            q.put({"type": "complete", "slug": slug})
+            q.put({"type": "complete", "slug": slug, "payload": payload})
         except Exception as exc:
             err_msg = str(exc)
             save_job(job_id, "error", {"step": "error", "label": err_msg, "pct": 100}, error=err_msg)
@@ -379,7 +379,11 @@ async def stream_job(job_id: str) -> StreamingResponse:
                 yield f"data: {json.dumps({'type': 'error', 'message': '任务不存在'}, ensure_ascii=False)}\n\n"
                 return
             if job["status"] == "complete" and job.get("slug"):
-                yield f"data: {json.dumps({'type': 'complete', 'slug': job['slug']}, ensure_ascii=False)}\n\n"
+                rep = get_report(job["slug"])
+                done_evt: dict[str, Any] = {"type": "complete", "slug": job["slug"]}
+                if rep and rep.get("payload"):
+                    done_evt["payload"] = rep["payload"]
+                yield f"data: {json.dumps(done_evt, ensure_ascii=False)}\n\n"
                 return
             if job["status"] == "error":
                 yield f"data: {json.dumps({'type': 'error', 'message': job.get('error') or '计算失败'}, ensure_ascii=False)}\n\n"
@@ -400,7 +404,14 @@ async def stream_job(job_id: str) -> StreamingResponse:
                 yield ": keepalive\n\n"
                 await asyncio.sleep(0.25)
 
-    return StreamingResponse(event_gen(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post("/studies/{slug}/robustness")
